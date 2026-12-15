@@ -5,6 +5,7 @@ import {
   parseGermanAmountToCents,
   parseGermanDate,
   parseSparkasseCsv,
+  SPARKASSE_FAMILY_EXPENSE_RULES,
 } from "./sparkasseImport";
 
 type Fixture = {
@@ -121,6 +122,20 @@ describe("Sparkasse CSV import engine", () => {
     expect(result.transactions[0]?.countsTowardFamilySpending).toBe(false);
     expect(result.transactions[1]?.status).toBe("review");
     expect(result.transactions[1]?.reviewReason).toContain("거래처 규칙");
+  });
+
+  it("classifies expandable household expense categories", () => {
+    const result = classifySparkasseRows([
+      row({ bookingDate: "01.12.26", bookingText: "LASTSCHRIFT", purpose: "Stadtwerke Ulm Strom", merchant: "Stadtwerke Ulm", amount: "-120,00" }),
+      row({ bookingDate: "02.12.26", bookingText: "LASTSCHRIFT", purpose: "Mobilfunk Vertrag", merchant: "Vodafone GmbH", amount: "-39,99" }),
+      row({ bookingDate: "03.12.26", bookingText: "LASTSCHRIFT", purpose: "Kfz Versicherung", merchant: "HUK Coburg", amount: "-82,50" }),
+      row({ bookingDate: "04.12.26", bookingText: "KARTENZAHLUNG", purpose: "Tankstelle", merchant: "Shell Station", amount: "-75,00" }),
+      row({ bookingDate: "05.12.26", bookingText: "KARTENZAHLUNG", purpose: "Rezept", merchant: "Apotheke am Markt", amount: "-18,40" }),
+    ]);
+
+    expect(result.transactions.map((transaction) => transaction.category)).toEqual(["공과금", "통신비", "보험", "교통", "의료"]);
+    expect(result.transactions.every((transaction) => transaction.status === "auto")).toBe(true);
+    expect(SPARKASSE_FAMILY_EXPENSE_RULES.map((rule) => rule.id)).toEqual(["utilities", "telecom", "insurance", "transport", "medical"]);
   });
 
   it("uses stable bank references and composite fingerprints to detect duplicates", () => {

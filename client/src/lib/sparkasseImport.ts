@@ -39,6 +39,56 @@ export type SparkasseImportResult = {
   errors: string[];
 };
 
+export type SparkasseCategorizationRule = {
+  id: string;
+  keywords: readonly string[];
+  category: string;
+  subcategory: string;
+  confidence: number;
+};
+
+/**
+ * Add new merchant keywords here instead of expanding classifyRow with more conditionals.
+ * Keywords are normalized before matching, so German umlauts and punctuation are ignored.
+ */
+export const SPARKASSE_FAMILY_EXPENSE_RULES: readonly SparkasseCategorizationRule[] = [
+  {
+    id: "utilities",
+    keywords: ["stadtwerke", "strom", "gas", "wasser", "heizung", "fernwaerme", "fernwarme", "energie", "enbw", "swu", "vattenfall", "eon"],
+    category: "공과금",
+    subcategory: "전기·가스·수도·난방",
+    confidence: 0.9,
+  },
+  {
+    id: "telecom",
+    keywords: ["telekom", "vodafone", "o2", "telefonica", "1und1", "mobilfunk", "internet", "telefon"],
+    category: "통신비",
+    subcategory: "휴대폰·인터넷",
+    confidence: 0.94,
+  },
+  {
+    id: "insurance",
+    keywords: ["versicherung", "allianz", "huk", "debeka", "axa", "ergo", "signal iduna", "wgv"],
+    category: "보험",
+    subcategory: "가정·자동차 보험",
+    confidence: 0.9,
+  },
+  {
+    id: "transport",
+    keywords: ["tankstelle", "shell", "aral", "esso", "total energies", "totalenergies", "deutsche bahn", "bahn", "uber", "taxi", "parkhaus", "apcoa", "ticket"],
+    category: "교통",
+    subcategory: "주유·대중교통·주차",
+    confidence: 0.87,
+  },
+  {
+    id: "medical",
+    keywords: ["apotheke", "arzt", "zahnarzt", "klinik", "krankenhaus", "sanitaetshaus", "praxis"],
+    category: "의료",
+    subcategory: "병원·약국",
+    confidence: 0.89,
+  },
+];
+
 const REQUIRED_COLUMNS = [
   "Buchungstag",
   "Valutadatum",
@@ -191,6 +241,10 @@ const familyExpense = (category: string, subcategory: string, confidence = 0.92)
 const rentalExpense = (subcategory: string, property = "Blaustein · Bahnhofstraße") => autoRule({ flow: "expense", area: "rental", category: "부동산 비용", subcategory, property, countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.88);
 const financeTransfer = (category: string, subcategory: string) => autoRule({ flow: "transfer", area: "finance", category, subcategory, countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.97);
 
+function matchesKeywordRule(text: string, rule: SparkasseCategorizationRule): boolean {
+  return rule.keywords.some((keyword) => text.includes(normalizeText(keyword)));
+}
+
 function classifyRow(row: SparkasseRawRow, amountCents: number): RuleResult {
   const text = joinedText(row);
   const merchant = normalizeText(merchantName(row));
@@ -211,6 +265,10 @@ function classifyRow(row: SparkasseRawRow, amountCents: number): RuleResult {
   if (!positive && (text.includes("avarda bank") || purpose.includes("mastercard"))) return financeTransfer("카드대금", "신용카드 상환");
   if (!positive && (text.includes("bhw bausparkasse") || text.includes("rate annuita") || text.includes("bauspar"))) return financeTransfer("저축·투자", "주택저축·대출 상환");
   if (!positive && (text.includes("hausverwaltung") || text.includes("weg ") || text.includes("instandhaltung") || text.includes("grundsteuer") || text.includes("wohngebaeudeversicherung"))) return rentalExpense("관리·수선");
+  if (!positive) {
+    const matchedRule = SPARKASSE_FAMILY_EXPENSE_RULES.find((rule) => matchesKeywordRule(text, rule));
+    if (matchedRule) return familyExpense(matchedRule.category, matchedRule.subcategory, matchedRule.confidence);
+  }
   if (!positive && (text.includes("lidl") || text.includes("aldi") || text.includes("rewe") || text.includes("mueller sag t danke") || text.includes("ulmer fleisch") || text.includes("bofrost"))) return familyExpense("식료품", "생활식품");
   if (!positive && (text.includes("bauhaus") || text.includes("h m ") || text.includes("h m 020"))) return familyExpense("주거·생활용품", "집수리·생활용품", 0.84);
   if (!positive && (text.includes("tkmaxx") || text.includes("zara") || text.includes("amazon") || text.includes("zalando") || text.includes("decathlon") || text.includes("douglas"))) return familyExpense("쇼핑·온라인 구매", "의류·온라인 쇼핑");
