@@ -1,0 +1,277 @@
+export type SparkasseRawRow = Record<string, string>;
+
+export type ClassificationFlow = "income" | "expense" | "transfer" | "excluded";
+export type FinancialArea = "family" | "rental" | "finance";
+export type ClassificationStatus = "auto" | "review";
+
+export type ClassifiedSparkasseTransaction = {
+  id: string;
+  bookingDate: string;
+  valueDate: string | null;
+  amountCents: number;
+  currency: string;
+  bookingText: string;
+  merchant: string;
+  purpose: string;
+  flow: ClassificationFlow;
+  area: FinancialArea;
+  category: string;
+  subcategory: string;
+  property?: string;
+  status: ClassificationStatus;
+  confidence: number;
+  reviewReason?: string;
+  fingerprint: string;
+  isDuplicate: boolean;
+  countsTowardFamilySpending: boolean;
+  countsAsRegularIncome: boolean;
+};
+
+export type SparkasseImportResult = {
+  transactions: ClassifiedSparkasseTransaction[];
+  summary: {
+    total: number;
+    autoClassified: number;
+    reviewNeeded: number;
+    duplicates: number;
+    rejected: number;
+  };
+  errors: string[];
+};
+
+const REQUIRED_COLUMNS = [
+  "Buchungstag",
+  "Valutadatum",
+  "Buchungstext",
+  "Verwendungszweck",
+  "Beguenstigter/Zahlungspflichtiger",
+  "Kundenreferenz (End-to-End)",
+  "Sammlerreferenz",
+  "Betrag",
+  "Waehrung",
+  "Info",
+];
+
+const column = (row: SparkasseRawRow, name: string) => row[name]?.trim() ?? "";
+
+export function decodeSparkasseCsv(data: ArrayBuffer | Uint8Array): string {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const utf8 = new TextDecoder("utf-8").decode(bytes);
+  if (!utf8.includes("�")) return utf8.replace(/^\uFEFF/, "");
+  return new TextDecoder("windows-1252").decode(bytes).replace(/^\uFEFF/, "");
+}
+
+/** RFC 4180-style delimiter parser with quoted newlines and escaped quotes. */
+export function parseDelimitedCsv(text: string, delimiter = ";"): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let quoted = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    const next = text[index + 1];
+    if (char === '"') {
+      if (quoted && next === '"') {
+        field += '"';
+        index += 1;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (char === delimiter && !quoted) {
+      row.push(field);
+      field = "";
+    } else if ((char === "\n" || char === "\r") && !quoted) {
+      if (char === "\r" && next === "\n") index += 1;
+      row.push(field);
+      if (row.some((value) => value.trim() !== "")) rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += char;
+    }
+  }
+
+  if (field !== "" || row.length > 0) {
+    row.push(field);
+    if (row.some((value) => value.trim() !== "")) rows.push(row);
+  }
+  if (quoted) throw new Error("CSV 따옴표가 닫히지 않았습니다.");
+  return rows;
+}
+
+export function parseSparkasseCsv(text: string): SparkasseRawRow[] {
+  const rows = parseDelimitedCsv(text);
+  if (rows.length < 2) throw new Error("Sparkasse CSV에 거래 행이 없습니다.");
+  const headers = rows[0].map((header) => header.replace(/^\uFEFF/, "").trim());
+  const missing = REQUIRED_COLUMNS.filter((required) => !headers.includes(required));
+  if (missing.length > 0) throw new Error(`필수 열이 없습니다: ${missing.join(", ")}`);
+
+  return rows.slice(1).map((values, rowIndex) => {
+    if (values.length !== headers.length) throw new Error(`${rowIndex + 2}행의 열 수가 헤더와 다릅니다.`);
+    return headers.reduce<SparkasseRawRow>((result, header, index) => {
+      result[header] = values[index]?.trim() ?? "";
+      return result;
+    }, {});
+  });
+}
+
+export function parseGermanDate(value: string): string {
+  const match = value.trim().match(/^(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})$/);
+  if (!match) throw new Error(`날짜 형식을 이해할 수 없습니다: ${value}`);
+  const [, day, month, rawYear] = match;
+  const year = rawYear.length === 2 ? `20${rawYear}` : rawYear;
+  return `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+}
+
+export function parseGermanAmountToCents(value: string): number {
+  const raw = value.trim().replace(/\s/g, "").replace(/[€]/g, "");
+  if (!raw) throw new Error("금액이 비어 있습니다.");
+  const sign = raw.startsWith("-") ? -1 : 1;
+  const unsigned = raw.replace(/^[+-]/, "");
+  const normalized = unsigned.includes(",")
+    ? unsigned.replace(/\./g, "").replace(",", ".")
+    : unsigned;
+  const amount = Number(normalized);
+  if (!Number.isFinite(amount)) throw new Error(`금액 형식을 이해할 수 없습니다: ${value}`);
+  return sign * Math.round(amount * 100);
+}
+
+function normalizeText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ß/g, "ss")
+    .toLowerCase()
+    .replace(/[^a-z0-9가-힣]+/g, " ")
+    .trim();
+}
+
+function joinedText(row: SparkasseRawRow): string {
+  return normalizeText([column(row, "Buchungstext"), column(row, "Verwendungszweck"), column(row, "Beguenstigter/Zahlungspflichtiger")].join(" "));
+}
+
+function merchantName(row: SparkasseRawRow): string {
+  const value = column(row, "Beguenstigter/Zahlungspflichtiger") || column(row, "Verwendungszweck");
+  return value.split(/[\/,]/)[0].trim() || "알 수 없는 거래처";
+}
+
+function stableHash(input: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fp_${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function fingerprintSparkasseRow(row: SparkasseRawRow, amountCents = parseGermanAmountToCents(column(row, "Betrag"))): string {
+  const stableReference = column(row, "Kundenreferenz (End-to-End)") || column(row, "Sammlerreferenz");
+  if (stableReference) return `bank_${normalizeText(stableReference)}`;
+  return stableHash([
+    column(row, "Auftragskonto"),
+    column(row, "Buchungstag"),
+    amountCents,
+    normalizeText(merchantName(row)),
+    normalizeText(column(row, "Verwendungszweck")),
+  ].join("|"));
+}
+
+type RuleResult = Omit<ClassifiedSparkasseTransaction, "id" | "bookingDate" | "valueDate" | "amountCents" | "currency" | "bookingText" | "merchant" | "purpose" | "fingerprint" | "isDuplicate">;
+
+function autoRule(result: Omit<RuleResult, "status" | "confidence" | "reviewReason">, confidence = 0.95): RuleResult {
+  return { ...result, status: "auto", confidence, countsTowardFamilySpending: result.countsTowardFamilySpending, countsAsRegularIncome: result.countsAsRegularIncome };
+}
+
+function reviewRule(base: Omit<RuleResult, "status" | "confidence" | "reviewReason">, reason: string): RuleResult {
+  return { ...base, status: "review", confidence: 0.35, reviewReason: reason, countsTowardFamilySpending: base.countsTowardFamilySpending, countsAsRegularIncome: base.countsAsRegularIncome };
+}
+
+const familyExpense = (category: string, subcategory: string, confidence = 0.92) => autoRule({ flow: "expense", area: "family", category, subcategory, countsTowardFamilySpending: true, countsAsRegularIncome: false }, confidence);
+const rentalExpense = (subcategory: string, property = "Blaustein · Bahnhofstraße") => autoRule({ flow: "expense", area: "rental", category: "부동산 비용", subcategory, property, countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.88);
+const financeTransfer = (category: string, subcategory: string) => autoRule({ flow: "transfer", area: "finance", category, subcategory, countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.97);
+
+function classifyRow(row: SparkasseRawRow, amountCents: number): RuleResult {
+  const text = joinedText(row);
+  const merchant = normalizeText(merchantName(row));
+  const purpose = normalizeText(column(row, "Verwendungszweck"));
+  const positive = amountCents > 0;
+
+  if (positive && (text.includes("adc automotive") || text.includes("adc salary"))) return autoRule({ flow: "income", area: "family", category: "근로소득", subcategory: "ADC 급여", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
+  if (positive && (text.includes("mueller gmbh") || text.includes("mueller sag t danke"))) return autoRule({ flow: "income", area: "family", category: "근로소득", subcategory: "배우자 미니잡", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.98);
+  if (positive && (text.includes("familienkasse") || text.includes("bundesagentur fuer arbeit"))) return autoRule({ flow: "income", area: "family", category: "Kindergeld", subcategory: "가족수당", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
+  if (positive && text.includes("celina theismann")) return autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "월세", property: "Blaustein · Bahnhofstraße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
+  if (positive && text.includes("tanja gresser") && purpose.includes("betriebskosten")) return autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "Betriebskosten", property: "Ulm · Söflinger Straße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
+  if (positive && text.includes("tanja gresser")) return autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "상가 임대료", property: "Ulm · Söflinger Straße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.98);
+  if (positive && text.includes("suk lae cho") && amountCents === 70000) return autoRule({ flow: "excluded", area: "finance", category: "제외·계좌이동", subcategory: "ING 유지비 목적 입금·환급", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.99);
+  if (positive && text.includes("jonas ehlert") && amountCents === 85000) return autoRule({ flow: "income", area: "finance", category: "일회성 수입", subcategory: "보증금 반환", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.99);
+  if (positive && text.includes("juergen thormann")) return autoRule({ flow: "income", area: "finance", category: "일회성 수입", subcategory: "대여금 회수", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.96);
+  if (positive && text.includes("paypal") && (purpose.includes("paypal") || purpose.includes("aliexpress") || text.includes("rueckerstattung"))) return autoRule({ flow: "income", area: "family", category: "환급·취소", subcategory: "구매 취소 환급", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.96);
+
+  if (!positive && (text.includes("avarda bank") || purpose.includes("mastercard"))) return financeTransfer("카드대금", "신용카드 상환");
+  if (!positive && (text.includes("bhw bausparkasse") || text.includes("rate annuita") || text.includes("bauspar"))) return financeTransfer("저축·투자", "주택저축·대출 상환");
+  if (!positive && (text.includes("hausverwaltung") || text.includes("weg ") || text.includes("instandhaltung") || text.includes("grundsteuer") || text.includes("wohngebaeudeversicherung"))) return rentalExpense("관리·수선");
+  if (!positive && (text.includes("lidl") || text.includes("aldi") || text.includes("rewe") || text.includes("mueller sag t danke") || text.includes("ulmer fleisch") || text.includes("bofrost"))) return familyExpense("식료품", "생활식품");
+  if (!positive && (text.includes("bauhaus") || text.includes("h m ") || text.includes("h m 020"))) return familyExpense("주거·생활용품", "집수리·생활용품", 0.84);
+  if (!positive && (text.includes("tkmaxx") || text.includes("zara") || text.includes("amazon") || text.includes("zalando") || text.includes("decathlon") || text.includes("douglas"))) return familyExpense("쇼핑·온라인 구매", "의류·온라인 쇼핑");
+  if (!positive && (text.includes("mol cbv") || text.includes("cafe") || text.includes("baeck") || text.includes("siegel backkultur"))) return familyExpense("외식·여가", "외식·카페", 0.82);
+  if (!positive && (text.includes("bargeldauszahlung") || text.includes("bargeldauszahlung"))) return familyExpense("현금·기타", "현금 인출", 0.98);
+  if (!positive && text.includes("entgeltabschluss")) return financeTransfer("은행 수수료", "계좌 유지·거래 수수료");
+
+  if (positive) return reviewRule({ flow: "income", area: "family", category: "미분류 수입", subcategory: "확인 필요", countsTowardFamilySpending: false, countsAsRegularIncome: false }, "수입처와 수입 유형을 확인해 주세요.");
+  if (amountCents < 0) return reviewRule({ flow: "expense", area: "family", category: "미분류 지출", subcategory: "확인 필요", countsTowardFamilySpending: true, countsAsRegularIncome: false }, "거래처 규칙이 없어 지출 분류를 확인해 주세요.");
+  return reviewRule({ flow: "excluded", area: "finance", category: "금액 없음", subcategory: "확인 필요", countsTowardFamilySpending: false, countsAsRegularIncome: false }, "금액이 0이므로 거래 유형을 확인해 주세요.");
+}
+
+export function classifySparkasseRows(rows: SparkasseRawRow[], existingFingerprints = new Set<string>()): SparkasseImportResult {
+  const transactions: ClassifiedSparkasseTransaction[] = [];
+  const seen = new Set(existingFingerprints);
+  const errors: string[] = [];
+
+  rows.forEach((row, index) => {
+    try {
+      const amountCents = parseGermanAmountToCents(column(row, "Betrag"));
+      const currency = column(row, "Waehrung") || "EUR";
+      if (currency !== "EUR") throw new Error(`지원하지 않는 통화: ${currency}`);
+      const fingerprint = fingerprintSparkasseRow(row, amountCents);
+      const isDuplicate = seen.has(fingerprint);
+      seen.add(fingerprint);
+      const rule = classifyRow(row, amountCents);
+      const status: ClassificationStatus = isDuplicate || rule.status === "review" ? "review" : "auto";
+      const reviewReason = isDuplicate ? "기존 거래 또는 같은 파일 안의 거래와 중복 가능성이 있습니다." : rule.reviewReason;
+      transactions.push({
+        id: fingerprint,
+        bookingDate: parseGermanDate(column(row, "Buchungstag")),
+        valueDate: column(row, "Valutadatum") ? parseGermanDate(column(row, "Valutadatum")) : null,
+        amountCents,
+        currency,
+        bookingText: column(row, "Buchungstext"),
+        merchant: merchantName(row),
+        purpose: column(row, "Verwendungszweck"),
+        ...rule,
+        status,
+        reviewReason,
+        fingerprint,
+        isDuplicate,
+      });
+    } catch (error) {
+      errors.push(`${index + 2}행: ${error instanceof Error ? error.message : "거래를 읽지 못했습니다."}`);
+    }
+  });
+
+  return {
+    transactions,
+    summary: {
+      total: rows.length,
+      autoClassified: transactions.filter((transaction) => transaction.status === "auto").length,
+      reviewNeeded: transactions.filter((transaction) => transaction.status === "review").length,
+      duplicates: transactions.filter((transaction) => transaction.isDuplicate).length,
+      rejected: errors.length,
+    },
+    errors,
+  };
+}
+
+export function parseAndClassifySparkasseCsv(text: string, existingFingerprints = new Set<string>()): SparkasseImportResult {
+  return classifySparkasseRows(parseSparkasseCsv(text), existingFingerprints);
+}
