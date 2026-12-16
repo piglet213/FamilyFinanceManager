@@ -12,6 +12,7 @@ export type ClassifiedSparkasseTransaction = {
   currency: string;
   bookingText: string;
   merchant: string;
+  ruleMerchant: string;
   purpose: string;
   flow: ClassificationFlow;
   area: FinancialArea;
@@ -19,7 +20,9 @@ export type ClassifiedSparkasseTransaction = {
   subcategory: string;
   property?: string;
   status: ClassificationStatus;
+  classificationStatus: ClassificationStatus;
   confidence: number;
+  recommendationReason: string;
   reviewReason?: string;
   fingerprint: string;
   isDuplicate: boolean;
@@ -227,14 +230,18 @@ export function fingerprintSparkasseRow(row: SparkasseRawRow, amountCents = pars
   ].join("|"));
 }
 
-type RuleResult = Omit<ClassifiedSparkasseTransaction, "id" | "bookingDate" | "valueDate" | "amountCents" | "currency" | "bookingText" | "merchant" | "purpose" | "fingerprint" | "isDuplicate">;
+type RuleResult = Omit<ClassifiedSparkasseTransaction, "id" | "bookingDate" | "valueDate" | "amountCents" | "currency" | "bookingText" | "merchant" | "ruleMerchant" | "purpose" | "fingerprint" | "isDuplicate" | "classificationStatus">;
 
-function autoRule(result: Omit<RuleResult, "status" | "confidence" | "reviewReason">, confidence = 0.95): RuleResult {
-  return { ...result, status: "auto", confidence, countsTowardFamilySpending: result.countsTowardFamilySpending, countsAsRegularIncome: result.countsAsRegularIncome };
+function autoRule(result: Omit<RuleResult, "status" | "confidence" | "reviewReason" | "recommendationReason">, confidence = 0.95): RuleResult {
+  return { ...result, status: "auto", confidence, recommendationReason: "", countsTowardFamilySpending: result.countsTowardFamilySpending, countsAsRegularIncome: result.countsAsRegularIncome };
 }
 
-function reviewRule(base: Omit<RuleResult, "status" | "confidence" | "reviewReason">, reason: string): RuleResult {
-  return { ...base, status: "review", confidence: 0.35, reviewReason: reason, countsTowardFamilySpending: base.countsTowardFamilySpending, countsAsRegularIncome: base.countsAsRegularIncome };
+function reviewRule(base: Omit<RuleResult, "status" | "confidence" | "reviewReason" | "recommendationReason">, reason: string): RuleResult {
+  return { ...base, status: "review", confidence: 0.35, reviewReason: reason, recommendationReason: reason, countsTowardFamilySpending: base.countsTowardFamilySpending, countsAsRegularIncome: base.countsAsRegularIncome };
+}
+
+function needsReview(result: RuleResult, reason: string): RuleResult {
+  return { ...result, status: "review", reviewReason: reason, recommendationReason: `${result.recommendationReason} · ${reason}` };
 }
 
 const familyExpense = (category: string, subcategory: string, confidence = 0.92) => autoRule({ flow: "expense", area: "family", category, subcategory, countsTowardFamilySpending: true, countsAsRegularIncome: false }, confidence);
@@ -247,34 +254,41 @@ function matchesKeywordRule(text: string, rule: SparkasseCategorizationRule): bo
 
 function classifyRow(row: SparkasseRawRow, amountCents: number): RuleResult {
   const text = joinedText(row);
-  const merchant = normalizeText(merchantName(row));
   const purpose = normalizeText(column(row, "Verwendungszweck"));
   const positive = amountCents > 0;
+  const explain = (result: RuleResult, keywords: string[], extra = ""): RuleResult => {
+    const matched = keywords.filter((keyword) => text.includes(normalizeText(keyword)));
+    return { ...result, recommendationReason: `거래 내용에서 '${matched.join("', '")}' 일치 · ${positive ? "입금" : "출금"}${extra}` };
+  };
 
-  if (positive && (text.includes("adc automotive") || text.includes("adc salary"))) return autoRule({ flow: "income", area: "family", category: "근로소득", subcategory: "ADC 급여", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
-  if (positive && (text.includes("mueller gmbh") || text.includes("mueller sag t danke"))) return autoRule({ flow: "income", area: "family", category: "근로소득", subcategory: "배우자 미니잡", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.98);
-  if (positive && (text.includes("familienkasse") || text.includes("bundesagentur fuer arbeit"))) return autoRule({ flow: "income", area: "family", category: "Kindergeld", subcategory: "가족수당", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
-  if (positive && text.includes("celina theismann")) return autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "월세", property: "Blaustein · Bahnhofstraße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
-  if (positive && text.includes("tanja gresser") && purpose.includes("betriebskosten")) return autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "Betriebskosten", property: "Ulm · Söflinger Straße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99);
-  if (positive && text.includes("tanja gresser")) return autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "상가 임대료", property: "Ulm · Söflinger Straße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.98);
-  if (positive && text.includes("suk lae cho") && amountCents === 70000) return autoRule({ flow: "excluded", area: "finance", category: "제외·계좌이동", subcategory: "ING 유지비 목적 입금·환급", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.99);
-  if (positive && text.includes("jonas ehlert") && amountCents === 85000) return autoRule({ flow: "income", area: "finance", category: "일회성 수입", subcategory: "보증금 반환", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.99);
-  if (positive && text.includes("juergen thormann")) return autoRule({ flow: "income", area: "finance", category: "일회성 수입", subcategory: "대여금 회수", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.96);
-  if (positive && text.includes("paypal") && (purpose.includes("paypal") || purpose.includes("aliexpress") || text.includes("rueckerstattung"))) return autoRule({ flow: "income", area: "family", category: "환급·취소", subcategory: "구매 취소 환급", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.96);
+  if (positive && (text.includes("adc automotive") || text.includes("adc salary"))) return explain(autoRule({ flow: "income", area: "family", category: "근로소득", subcategory: "ADC 급여", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99), ["adc automotive", "adc salary"]);
+  if (positive && (text.includes("mueller gmbh") || text.includes("mueller sag t danke"))) return explain(autoRule({ flow: "income", area: "family", category: "근로소득", subcategory: "배우자 미니잡", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.98), ["mueller gmbh", "mueller sag t danke"]);
+  if (positive && (text.includes("familienkasse") || text.includes("bundesagentur fuer arbeit"))) return explain(autoRule({ flow: "income", area: "family", category: "Kindergeld", subcategory: "가족수당", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99), ["familienkasse", "bundesagentur fuer arbeit"]);
+  if (positive && text.includes("celina theismann")) return explain(autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "월세", property: "Blaustein · Bahnhofstraße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99), ["celina theismann"]);
+  if (positive && text.includes("tanja gresser") && purpose.includes("betriebskosten")) return explain(autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "Betriebskosten", property: "Ulm · Söflinger Straße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.99), ["tanja gresser", "betriebskosten"]);
+  if (positive && text.includes("tanja gresser")) return explain(autoRule({ flow: "income", area: "rental", category: "임대수입", subcategory: "상가 임대료", property: "Ulm · Söflinger Straße", countsTowardFamilySpending: false, countsAsRegularIncome: true }, 0.98), ["tanja gresser"]);
+  if (positive && text.includes("suk lae cho") && amountCents === 70000) return explain(autoRule({ flow: "excluded", area: "finance", category: "제외·계좌이동", subcategory: "ING 유지비 목적 입금·환급", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.99), ["suk lae cho"], " · 금액 700,00 €");
+  if (positive && text.includes("jonas ehlert") && amountCents === 85000) return explain(autoRule({ flow: "income", area: "finance", category: "일회성 수입", subcategory: "보증금 반환", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.99), ["jonas ehlert"], " · 금액 850,00 €");
+  if (positive && text.includes("juergen thormann")) return explain(autoRule({ flow: "income", area: "finance", category: "일회성 수입", subcategory: "대여금 회수", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.96), ["juergen thormann"]);
+  if (positive && text.includes("paypal") && (purpose.includes("paypal") || purpose.includes("aliexpress") || text.includes("rueckerstattung"))) return needsReview(explain(autoRule({ flow: "income", area: "family", category: "환급·취소", subcategory: "구매 취소 환급", countsTowardFamilySpending: false, countsAsRegularIncome: false }, 0.96), ["paypal", "aliexpress", "rueckerstattung"]), "환불 여부와 원래 거래를 확인해 주세요.");
 
-  if (!positive && (text.includes("avarda bank") || purpose.includes("mastercard"))) return financeTransfer("카드대금", "신용카드 상환");
-  if (!positive && (text.includes("bhw bausparkasse") || text.includes("rate annuita") || text.includes("bauspar"))) return financeTransfer("저축·투자", "주택저축·대출 상환");
-  if (!positive && (text.includes("hausverwaltung") || text.includes("weg ") || text.includes("instandhaltung") || text.includes("grundsteuer") || text.includes("wohngebaeudeversicherung"))) return rentalExpense("관리·수선");
+  if (!positive && (text.includes("avarda bank") || purpose.includes("mastercard"))) return needsReview(explain(financeTransfer("카드대금", "카드 사용 내역 확인"), ["avarda bank", "mastercard"]), "청구액의 사용 내역을 확인하고, 개별 카드 내역과 중복되지 않도록 분류해 주세요.");
+  if (!positive && (text.includes("bhw bausparkasse") || text.includes("rate annuita") || text.includes("bauspar"))) return explain(financeTransfer("저축·투자", "주택저축·대출 상환"), ["bhw bausparkasse", "rate annuita", "bauspar"]);
+  if (!positive && (text.includes("hausverwaltung") || text.includes("weg ") || text.includes("instandhaltung") || text.includes("grundsteuer") || text.includes("wohngebaeudeversicherung"))) return needsReview(explain(rentalExpense("관리·수선"), ["hausverwaltung", "weg ", "instandhaltung", "grundsteuer", "wohngebaeudeversicherung"], " · 부동산은 기존 규칙에 지정됨"), "관련 부동산을 확인해 주세요.");
   if (!positive) {
     const matchedRule = SPARKASSE_FAMILY_EXPENSE_RULES.find((rule) => matchesKeywordRule(text, rule));
-    if (matchedRule) return familyExpense(matchedRule.category, matchedRule.subcategory, matchedRule.confidence);
+    if (matchedRule) {
+      const keyword = matchedRule.keywords.find((value) => text.includes(normalizeText(value)));
+      return { ...familyExpense(matchedRule.category, matchedRule.subcategory, matchedRule.confidence), recommendationReason: `거래처 또는 거래 내용에서 '${keyword}' 규칙이 일치했습니다.` };
+    }
   }
-  if (!positive && (text.includes("lidl") || text.includes("aldi") || text.includes("rewe") || text.includes("mueller sag t danke") || text.includes("ulmer fleisch") || text.includes("bofrost"))) return familyExpense("식료품", "생활식품");
-  if (!positive && (text.includes("bauhaus") || text.includes("h m ") || text.includes("h m 020"))) return familyExpense("주거·생활용품", "집수리·생활용품", 0.84);
-  if (!positive && (text.includes("tkmaxx") || text.includes("zara") || text.includes("amazon") || text.includes("zalando") || text.includes("decathlon") || text.includes("douglas"))) return familyExpense("쇼핑·온라인 구매", "의류·온라인 쇼핑");
-  if (!positive && (text.includes("mol cbv") || text.includes("cafe") || text.includes("baeck") || text.includes("siegel backkultur"))) return familyExpense("외식·여가", "외식·카페", 0.82);
-  if (!positive && (text.includes("bargeldauszahlung") || text.includes("bargeldauszahlung"))) return familyExpense("현금·기타", "현금 인출", 0.98);
-  if (!positive && text.includes("entgeltabschluss")) return financeTransfer("은행 수수료", "계좌 유지·거래 수수료");
+  if (!positive && (text.includes("lidl") || text.includes("aldi") || text.includes("rewe") || text.includes("mueller sag t danke") || text.includes("ulmer fleisch") || text.includes("bofrost"))) return explain(familyExpense("식료품", "생활식품"), ["lidl", "aldi", "rewe", "mueller sag t danke", "ulmer fleisch", "bofrost"]);
+  if (!positive && (text.includes("bauhaus") || text.includes("h m ") || text.includes("h m 020"))) return explain(familyExpense("주거·생활용품", "집수리·생활용품", 0.84), ["bauhaus", "h m ", "h m 020"]);
+  if (!positive && text.includes("amazon")) return needsReview(explain(familyExpense("쇼핑·온라인 구매", "의류·온라인 쇼핑"), ["amazon"]), "거래처만으로 구매 내용을 알 수 없습니다.");
+  if (!positive && (text.includes("tkmaxx") || text.includes("zara") || text.includes("zalando") || text.includes("decathlon") || text.includes("douglas"))) return explain(familyExpense("쇼핑·온라인 구매", "의류·온라인 쇼핑"), ["tkmaxx", "zara", "zalando", "decathlon", "douglas"]);
+  if (!positive && (text.includes("mol cbv") || text.includes("cafe") || text.includes("baeck") || text.includes("siegel backkultur"))) return explain(familyExpense("외식·여가", "외식·카페", 0.82), ["mol cbv", "cafe", "baeck", "siegel backkultur"]);
+  if (!positive && text.includes("bargeldauszahlung")) return needsReview(explain(familyExpense("현금·기타", "현금 인출", 0.98), ["bargeldauszahlung"]), "현금 인출은 실제 소비 내역이 아닙니다. 집계 방식을 확인해 주세요.");
+  if (!positive && text.includes("entgeltabschluss")) return explain(financeTransfer("은행 수수료", "계좌 유지·거래 수수료"), ["entgeltabschluss"]);
 
   if (positive) return reviewRule({ flow: "income", area: "family", category: "미분류 수입", subcategory: "확인 필요", countsTowardFamilySpending: false, countsAsRegularIncome: false }, "수입처와 수입 유형을 확인해 주세요.");
   if (amountCents < 0) return reviewRule({ flow: "expense", area: "family", category: "미분류 지출", subcategory: "확인 필요", countsTowardFamilySpending: true, countsAsRegularIncome: false }, "거래처 규칙이 없어 지출 분류를 확인해 주세요.");
@@ -295,6 +309,7 @@ export function classifySparkasseRows(rows: SparkasseRawRow[], existingFingerpri
       const isDuplicate = seen.has(fingerprint);
       seen.add(fingerprint);
       const rule = classifyRow(row, amountCents);
+      const recommendationReason = rule.recommendationReason || `거래처·거래 내용과 금액 방향이 '${rule.category} · ${rule.subcategory}' 분류 규칙과 일치했습니다.`;
       const status: ClassificationStatus = isDuplicate || rule.status === "review" ? "review" : "auto";
       const reviewReason = isDuplicate ? "기존 거래 또는 같은 파일 안의 거래와 중복 가능성이 있습니다." : rule.reviewReason;
       transactions.push({
@@ -305,8 +320,11 @@ export function classifySparkasseRows(rows: SparkasseRawRow[], existingFingerpri
         currency,
         bookingText: column(row, "Buchungstext"),
         merchant: merchantName(row),
+        ruleMerchant: column(row, "Beguenstigter/Zahlungspflichtiger"),
         purpose: column(row, "Verwendungszweck"),
         ...rule,
+        classificationStatus: rule.status,
+        recommendationReason,
         status,
         reviewReason,
         fingerprint,

@@ -1,7 +1,7 @@
 # Family Finance Manager — Phase 1 UI architecture
 
 ## Product posture
-A Korean-first family-finance dashboard for a household in Germany. This phase is a frontend-only prototype using synthetic demo data; no authentication, database, bank connection, CSV persistence, or production financial data is included.
+A Korean-first family-finance dashboard for a household in Germany. Financial screens remain a frontend-only prototype using synthetic data, with no bank connection or CSV persistence. The family category manager is an approved exception and uses Supabase Auth and PostgreSQL for family-scoped category names.
 
 The primary source assumption is one Sparkasse Girokonto where salary, family living costs, rental income, property expenses, and loan repayments are mixed together. ING-DiBa is visible as a secondary account for future support. The user flow is monthly CSV upload and review, not daily manual entry.
 
@@ -30,12 +30,16 @@ A persistent desktop rail and a compact mobile bottom dock frame an asymmetric e
 - A three-part dashboard summary for family living costs, rental net cash flow, and total financial cash flow.
 - A twelve-month income/outflow chart with explicit labels and a text legend.
 - Transaction rows that pair financial area, major/subcategory, related property, and automatic/review status.
-- A step-based Sparkasse CSV import flow with duplicate review before the prototype import confirmation.
+- A step-based Sparkasse CSV import flow with per-row classification, recommendation reasons, and explicit duplicate decisions before the prototype confirmation.
+- Card settlement review can allocate the charge to multiple manually entered expense categories; positive cent amounts must add up exactly to the original debit. Allocations apply only to the current in-memory preview, not recurring rules or persisted transactions.
+- Family members can add or rename shared spending categories and subcategories through Supabase. Row-level security limits access to manually registered family memberships; these names are suggestions in the CSV editor and do not change the static dashboard or existing demo transactions.
 - Rental-property cards with rent, Betriebskosten, property costs, loan repayment, and net cash flow.
 - Budget threshold bars with explicit text labels: 안전, 주의, 초과.
 
 ## Interaction philosophy
-Controls are direct and reversible. Navigation changes the visible view without backend assumptions. Search and filters update the demo list immediately. The transaction editor changes the local prototype state and confirms that the corrected classification would be remembered on the next CSV import. CSV actions move through preview/review/success states without saving a file. Property detail cards expand in place. Theme preference persists locally.
+Controls are direct and reversible. Navigation changes the visible view without backend assumptions. Search and filters update the demo list immediately. The CSV review editor changes only the current in-memory preview; undecided duplicates and unclassified transactions remain on hold. Users can create, edit, or delete temporary classification rules, which are applied on subsequent CSV reads while the import screen stays open. Matching uses the full original merchant, optional exact purpose, and amount direction; conflicting rules require review. The completion screen does not save transactions or rules, and leaving or refreshing the screen clears the temporary rules. Property detail cards expand in place. Theme preference persists locally.
+
+For split card settlements, expense categories belong to the allocations; the parent payment is not itself counted as family spending. A future real import and reporting implementation must avoid double counting these allocations against separately imported card transactions.
 
 ## Animation
 Use short 150–220ms opacity/transform transitions only for view changes, menus, and feedback. Respect `prefers-reduced-motion`; do not animate financial values or charts continuously.

@@ -1,7 +1,7 @@
 # Family Finance Manager — Phase 1 UI prototype requirements
 
 ## Scope
-Build a frontend-only UI prototype with synthetic financial data. Do not implement backend, database, authentication, CSV persistence, bank connections, or production data in this phase.
+Build a frontend UI prototype with synthetic financial data. The family category manager is an approved exception: it uses Supabase authentication and database storage for shared category names. Other screens remain demo-only; do not persist CSV transactions or implement bank connections or production financial data in this phase.
 
 ## Screens
 - Dashboard: family living costs, rental-property cash flow, total financial cash flow, recent 12-month trend, budget utilization, demo account balances, category spending and recent transactions.
@@ -41,4 +41,4 @@ Build a frontend-only UI prototype with synthetic financial data. Do not impleme
 - Positive, negative, and transfer amounts are distinct in text and styling.
 - Transfers, savings, and loan repayment are visibly excluded from family real consumption.
 - Every CSV and financial value is clearly synthetic/demo data.
-- No live bank connection, data persistence, authentication, or database behavior is included.
+- Only family category names are persisted, with authenticated family-scoped access. CSV transactions and financial data remain demo-only; no live bank connection is included.

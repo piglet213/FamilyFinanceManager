@@ -1,8 +1,12 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { useTheme } from "@/contexts/ThemeContext";
 import { decodeSparkasseCsv, parseAndClassifySparkasseCsv, SPARKASSE_FAMILY_EXPENSE_RULES, type SparkasseImportResult } from "@/lib/sparkasseImport";
+import { CsvReviewCard } from "@/components/CsvReviewCard";
+import { CsvRuleManager } from "@/components/CsvRuleManager";
+import { FamilyCategoriesPage } from "@/components/FamilyCategoriesPage";
+import { confirmClassification, createReviewRows, createUserRule, sameUserRule, summarizeReview, type ReviewRow, type UserClassificationRule } from "@/lib/sparkasseReview";
 import {
   ArrowDownLeft,
   ArrowDownRight,
@@ -282,6 +286,7 @@ const navItems = [
   { href: "/properties", label: "임대 부동산", icon: Building2 },
   { href: "/accounts", label: "계좌", icon: Landmark },
   { href: "/budgets", label: "예산", icon: BarChart3 },
+  { href: "/categories", label: "카테고리", icon: Tags },
 ];
 const mobileNavItems = [navItems[0], navItems[1], navItems[2], navItems[3]];
 
@@ -513,19 +518,24 @@ function CsvImportPage({ toast, onAdd }: { toast: (message: string) => void; onA
   const [fileName, setFileName] = useState("");
   const [importResult, setImportResult] = useState<SparkasseImportResult | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  const previewRows = importResult?.transactions.slice(0, 5).map((transaction) => ({
+  const [rows, setRows] = useState<ReviewRow[]>([]);
+  const [rules, setRules] = useState<UserClassificationRule[]>([]);
+  const nextRuleId = useRef(1);
+  const summary = summarizeReview(rows);
+  const previewRows = rows.slice(0, 5).map(({ transaction, classificationConfirmed, manuallyConfirmed, userRuleApplied, duplicateDecision, allocations }, index) => ({
+    rowId: index,
     date: transaction.bookingDate.split("-").reverse().join("."),
     merchant: transaction.merchant,
     amount: `${transaction.amountCents >= 0 ? "+" : "-"}${euro(Math.abs(transaction.amountCents) / 100)}`,
-    category: `${transaction.category} · ${transaction.area === "rental" ? "임대 부동산" : transaction.area === "finance" ? "금융·자산" : "가족 생활비"}`,
-    status: transaction.isDuplicate ? "중복 가능" : transaction.status === "review" ? "검토 필요" : "자동 분류",
-  })) ?? [];
-  const reviewRows = importResult?.transactions.filter((transaction) => transaction.status === "review" || transaction.isDuplicate) ?? [];
+    category: allocations.length && classificationConfirmed ? `카드대금 · ${allocations.length}개 지출로 분할` : `${transaction.category} · ${transaction.area === "rental" ? "임대 부동산" : transaction.area === "finance" ? "금융·자산" : "가족 생활비"}`,
+    status: duplicateDecision === "exclude" ? "제외됨" : duplicateDecision === "pending" ? "중복 가능" : !classificationConfirmed ? "검토 필요" : manuallyConfirmed ? "직접 확인" : userRuleApplied ? "사용자 규칙 적용" : "자동 분류",
+  }));
   const parseImportedText = (text: string, name: string) => {
     try {
       const parsed = parseAndClassifySparkasseCsv(text);
       setImportResult(parsed);
-      setImportError(parsed.errors.length > 0 ? `${parsed.errors.length}건을 읽지 못했습니다. 미리보기에서 제외했어요.` : null);
+      setRows(createReviewRows(parsed.transactions, rules));
+      setImportError(parsed.errors.length > 0 ? `${parsed.errors.length}건을 읽지 못했습니다: ${parsed.errors.join(" / ")}` : null);
       setFileName(name);
       setStep("preview");
       toast(`${name}을(를) 읽었어요. 자동 분류 결과를 확인해 주세요.`);
@@ -534,7 +544,14 @@ function CsvImportPage({ toast, onAdd }: { toast: (message: string) => void; onA
       setStep("upload");
     }
   };
-  const selectFile = async (file?: File) => { if (!file) return; parseImportedText(decodeSparkasseCsv(await file.arrayBuffer()), file.name); };
+  const selectFile = async (file?: File) => {
+    if (!file) return;
+    try {
+      parseImportedText(decodeSparkasseCsv(await file.arrayBuffer()), file.name);
+    } catch (error) {
+      setImportError(error instanceof Error ? `파일을 읽지 못했습니다: ${error.message}` : "파일을 읽지 못했습니다.");
+    }
+  };
   const useDemoFile = () => {
     const demoCsv = [
       '"Auftragskonto";"Buchungstag";"Valutadatum";"Buchungstext";"Verwendungszweck";"Glaeubiger ID";"Mandatsreferenz";"Kundenreferenz (End-to-End)";"Sammlerreferenz";"Lastschrift Ursprungsbetrag";"Auslagenersatz Ruecklastschrift";"Beguenstigter/Zahlungspflichtiger";"Kontonummer/IBAN";"BIC (SWIFT-Code)";"Betrag";"Waehrung";"Info"',
@@ -549,17 +566,50 @@ function CsvImportPage({ toast, onAdd }: { toast: (message: string) => void; onA
   };
   return <AppShell title="CSV 가져오기" subtitle="매월 Sparkasse 파일을 업로드하고 자동 분류 결과를 확인하세요." onAdd={onAdd}>
     <div className="flex flex-wrap items-end justify-between gap-4"><div><DemoBadge /><h2 className="mt-4 text-2xl font-semibold tracking-tight">Sparkasse CSV 가져오기</h2><p className="mt-1 text-sm text-muted-foreground">실제 파일은 저장하지 않는 UI 프로토타입입니다. 샘플 데이터로 전체 흐름을 확인할 수 있어요.</p></div><div className="rounded-xl bg-muted px-3 py-2 text-xs text-muted-foreground">은행 연결 없음 · 데모 전용</div></div>
+    <CsvRuleManager rules={rules} onChange={(updated) => setRules((current) => current.map((rule) => rule.id === updated.id ? updated : rule))} onDelete={(id) => setRules((current) => current.filter((rule) => rule.id !== id))} />
     <Card className="mt-6"><CsvStepBar step={step} />
       {step === "upload" && <div className="mt-8"><label htmlFor="sparkasse-file" className="flex cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed border-primary/30 bg-primary/5 px-6 py-12 text-center transition-colors hover:border-primary/60 hover:bg-primary/10"><div className="grid size-14 place-items-center rounded-2xl bg-primary/10 text-primary"><UploadCloud className="size-7" /></div><div className="mt-4 text-lg font-semibold">Sparkasse CSV 파일을 선택하세요</div><div className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">파일을 이 영역에 놓거나 선택 버튼을 눌러 주세요. CSV 열 매핑과 중복 거래를 다음 단계에서 확인합니다.</div><span className="mt-5 inline-flex rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground">파일 선택</span><input id="sparkasse-file" type="file" accept=".csv,text/csv" className="sr-only" onChange={(event) => void selectFile(event.target.files?.[0])} /></label>{importError && <div role="alert" className="mt-4 rounded-2xl border border-orange-300/50 bg-orange-500/5 p-3 text-sm text-orange-700 dark:text-orange-300">{importError}</div>}<div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border p-4"><div><div className="text-sm font-semibold">파일 없이 흐름 먼저 보기</div><div className="mt-1 text-xs text-muted-foreground">합성 Sparkasse CSV로 실제 파싱·분류 흐름을 확인합니다.</div></div><button onClick={useDemoFile} className="rounded-xl border border-border px-3 py-2 text-sm font-semibold hover:bg-muted">샘플 CSV 사용</button></div></div>}
-      {step === "preview" && <div className="mt-8"><div className="flex flex-wrap items-center justify-between gap-3"><div><div className="text-sm text-muted-foreground">선택한 파일</div><div className="mt-1 flex items-center gap-2 font-semibold"><FileCheck2 className="size-4 text-primary" />{fileName || "Sparkasse_2026-12.csv"}</div></div><button onClick={() => setStep("upload")} className="rounded-xl border border-border px-3 py-2 text-sm font-semibold hover:bg-muted">다른 파일 선택</button></div><div className="mt-5 grid gap-3 sm:grid-cols-4"><StatCard label="총 거래" value={`${importResult?.summary.total ?? 0}건`} detail="파싱된 거래" icon={<FileUp className="size-4" />} /><StatCard label="자동 분류" value={`${importResult?.summary.autoClassified ?? 0}건`} detail="규칙으로 분류됨" tone="positive" icon={<Sparkles className="size-4" />} /><StatCard label="검토 필요" value={`${importResult?.summary.reviewNeeded ?? 0}건`} detail="영역 또는 분류 확인" tone="warning" icon={<CircleHelp className="size-4" />} /><StatCard label="중복 가능" value={`${importResult?.summary.duplicates ?? 0}건`} detail="같은 참조값 감지" icon={<ArrowRightLeft className="size-4" />} /></div><ImportPreviewTable rows={previewRows} /><div className="mt-5 flex justify-end"><button onClick={() => setStep("review")} className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground">검토 화면으로 이동 <ChevronRight className="size-4" /></button></div></div>}
-      {step === "review" && <div className="mt-8"><div className="rounded-2xl border border-orange-300/50 bg-orange-500/5 p-4"><div className="flex items-start gap-3"><CircleHelp className="mt-0.5 size-5 shrink-0 text-orange-600" /><div><div className="font-semibold">가져오기 전에 {reviewRows.length}건을 확인해 주세요</div><div className="mt-1 text-sm leading-6 text-muted-foreground">검토 필요 거래와 중복 가능 거래는 기존 데이터에 바로 넣지 않습니다.</div></div></div></div>{reviewRows.length > 0 ? <div className="mt-5 space-y-3">{reviewRows.map((transaction) => <div key={`${transaction.fingerprint}-${transaction.bookingDate}`} className="flex flex-col gap-3 rounded-2xl border border-border p-4 sm:flex-row sm:items-center sm:justify-between"><div><div className="flex flex-wrap items-center gap-2"><span className="font-semibold">{transaction.merchant}</span><span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${transaction.isDuplicate ? "bg-sky-500/10 text-sky-700 dark:text-sky-300" : "bg-orange-500/10 text-orange-700 dark:text-orange-300"}`}>{transaction.isDuplicate ? "중복 가능" : "검토 필요"}</span></div><div className="mt-1 text-sm text-muted-foreground">{transaction.bookingDate.split("-").reverse().join(".")} · {transaction.amountCents >= 0 ? "+" : "-"}{euro(Math.abs(transaction.amountCents) / 100)} · {transaction.category} · {transaction.reviewReason ?? "분류 결과 확인"}</div></div><button onClick={() => toast("분류 수정 패널은 거래내역 화면에서 열 수 있어요.")} className="rounded-xl border border-border px-3 py-2 text-sm font-semibold hover:bg-muted">분류 확인</button></div>)}</div> : <div className="mt-5 rounded-2xl border border-primary/20 bg-primary/5 p-5 text-sm text-primary">확인할 거래가 없습니다. 모든 거래가 가져오기 조건을 통과했습니다.</div>}<div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-muted p-4"><div className="text-sm"><span className="font-semibold">{importResult?.summary.autoClassified ?? 0}건</span> 자동 분류 거래는 바로 가져올 수 있습니다.</div><div className="flex gap-2"><button onClick={() => setStep("preview")} className="rounded-xl border border-border px-4 py-2.5 text-sm font-semibold hover:bg-background">미리보기로 돌아가기</button><button onClick={() => setStep("done")} className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground"><Check className="size-4" /> {importResult?.summary.autoClassified ?? 0}건 가져오기</button></div></div></div>}
-      {step === "done" && <div className="mt-8 grid place-items-center rounded-3xl bg-primary/5 px-6 py-14 text-center"><div className="grid size-16 place-items-center rounded-full bg-primary text-primary-foreground"><Check className="size-8" /></div><div className="mt-5 text-xl font-semibold">CSV 가져오기를 준비했어요</div><div className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">데모 화면에서 자동 분류된 21건을 가져온 상태입니다. 실제 저장·은행 연결은 다음 개발 단계에서 구현합니다.</div><div className="mt-6 flex flex-wrap justify-center gap-2"><Link href="/transactions" className="rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground">거래내역 보기</Link><button onClick={() => { setStep("upload"); setFileName(""); }} className="rounded-xl border border-border px-4 py-2.5 text-sm font-semibold hover:bg-muted">새 CSV 업로드</button></div></div>}
+      {step === "preview" && <div className="mt-8"><div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><div className="text-sm text-muted-foreground">선택한 파일</div><div className="mt-1 flex items-center gap-2 break-all font-semibold"><FileCheck2 className="size-4 shrink-0 text-primary" />{fileName}</div></div><button onClick={() => setStep("upload")} className="rounded-xl border border-border px-3 py-2 text-sm font-semibold hover:bg-muted">다른 파일 선택</button></div>{importError && <p role="alert" className="mt-4 break-words text-sm text-orange-700 dark:text-orange-300">{importError}</p>}<div className="mt-5 grid gap-3 sm:grid-cols-4"><StatCard label="총 거래" value={`${importResult?.summary.total ?? 0}건`} detail="읽은 행 및 오류 포함" icon={<FileUp className="size-4" />} /><StatCard label="완료 가능" value={`${summary.ready}건`} detail="자동 또는 직접 분류" tone="positive" icon={<Sparkles className="size-4" />} /><StatCard label="보류" value={`${summary.pending}건`} detail="분류 또는 중복 결정 필요" tone="warning" icon={<CircleHelp className="size-4" />} /><StatCard label="제외" value={`${summary.excluded}건`} detail="중복으로 제외" icon={<ArrowRightLeft className="size-4" />} /></div><ImportPreviewTable rows={previewRows} /><div className="mt-5 flex justify-end"><button onClick={() => setStep("review")} className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground">검토 화면으로 이동 <ChevronRight className="size-4" /></button></div></div>}
+      {step === "review" && <div className="mt-8">
+        <div className="rounded-2xl border border-orange-300/50 bg-orange-500/5 p-4" aria-live="polite">
+          <div className="font-semibold">완료 가능 {summary.ready}건 · 보류 {summary.pending}건 · 제외 {summary.excluded}건</div>
+          <p className="mt-1 text-sm text-muted-foreground">모든 거래의 추천과 이유를 확인하고 수정할 수 있습니다. 미분류와 중복 미결정 거래는 보류됩니다.</p>
+        </div>
+        {importError && <p role="alert" className="mt-4 break-words text-sm text-orange-700 dark:text-orange-300">{importError}</p>}
+        <div className="mt-5 space-y-3">{rows.map((row, index) => <CsvReviewCard
+          key={index}
+          row={row}
+          matchingRows={row.transaction.isDuplicate ? rows.slice(0, index).filter((other) => other.transaction.fingerprint === row.transaction.fingerprint) : []}
+          onChange={(updated) => setRows((current) => current.map((item, itemIndex) => itemIndex === index ? updated : item))}
+          onConfirm={(currentRow, draft, scope) => {
+            const updated = confirmClassification(currentRow, draft);
+            if (scope !== "once") {
+              const rule = createUserRule(nextRuleId.current, currentRow.transaction, scope, draft);
+              if (rules.some((existing) => sameUserRule(existing, rule))) {
+                toast("같은 규칙이 이미 있습니다. 이번 거래만 확인했어요.");
+              } else {
+                nextRuleId.current += 1;
+                const nextRules = [...rules, rule];
+                setRules(nextRules);
+                toast(createReviewRows([currentRow.transaction], nextRules)[0]?.conflictingRules.length ? "규칙이 추가되었지만 다른 규칙과 충돌합니다. 다음 CSV에서 검토해 주세요." : "임시 규칙을 추가했습니다. 다음 CSV부터 적용됩니다.");
+              }
+            }
+            setRows((current) => current.map((item, itemIndex) => itemIndex === index ? updated : item));
+          }}
+        />)}</div>
+        {rows.length === 0 && <p className="mt-5 text-sm text-muted-foreground">검토할 거래가 없습니다.</p>}
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-muted p-4">
+          <p className="text-sm">자동 또는 직접 분류한 {summary.ready}건만 데모 완료에 포함됩니다. 실제 저장은 하지 않습니다.</p>
+          <div className="flex flex-wrap gap-2"><button onClick={() => setStep("preview")} className="rounded-xl border border-border px-4 py-2.5 text-sm font-semibold hover:bg-background">미리보기로 돌아가기</button><button disabled={summary.ready === 0} onClick={() => setStep("done")} className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-50"><Check className="size-4" /> {summary.ready}건 데모 확인</button></div>
+        </div>
+      </div>}
+      {step === "done" && <div className="mt-8 grid place-items-center rounded-3xl bg-primary/5 px-6 py-14 text-center"><div className="grid size-16 place-items-center rounded-full bg-primary text-primary-foreground"><Check className="size-8" /></div><div className="mt-5 text-xl font-semibold">데모 검토를 완료했어요</div><div className="mt-2 max-w-md text-center text-sm leading-6 text-muted-foreground">완료 가능 {summary.ready}건 · 보류 {summary.pending}건 · 제외 {summary.excluded}건. 실제 거래와 분류 규칙은 저장되지 않으며 거래내역에도 추가되지 않습니다.</div><div className="mt-6 flex flex-wrap justify-center gap-2"><button onClick={() => setStep("review")} className="rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground">검토로 돌아가기</button><button onClick={() => { setStep("upload"); setFileName(""); setImportResult(null); setRows([]); setImportError(null); }} className="rounded-xl border border-border px-4 py-2.5 text-sm font-semibold hover:bg-muted">새 CSV 업로드</button></div></div>}
     </Card>
   </AppShell>;
 }
 
-function ImportPreviewTable({ rows }: { rows: { date: string; merchant: string; amount: string; category: string; status: string }[] }) {
-  return <div className="mt-6 overflow-hidden rounded-2xl border border-border"><div className="border-b border-border bg-muted/60 px-4 py-3 text-sm font-semibold">자동 분류 미리보기 <span className="ml-1 text-xs font-normal text-muted-foreground">샘플 5건 표시</span></div><div className="divide-y divide-border">{rows.map((row) => <div key={`${row.date}-${row.merchant}`} className="grid gap-2 px-4 py-3 sm:grid-cols-[100px_1.2fr_1fr_130px]"><div className="text-xs text-muted-foreground">{row.date}</div><div className="min-w-0"><div className="truncate text-sm font-medium">{row.merchant}</div><div className="text-xs text-muted-foreground">{row.amount}</div></div><div className="text-sm text-muted-foreground">{row.category}</div><div><span className={`inline-flex rounded-full px-2 py-1 text-[11px] font-semibold ${row.status === "검토 필요" ? "bg-orange-500/10 text-orange-700 dark:text-orange-300" : row.status === "중복 가능" ? "bg-sky-500/10 text-sky-700 dark:text-sky-300" : "bg-primary/10 text-primary"}`}>{row.status}</span></div></div>)}</div></div>;
+function ImportPreviewTable({ rows }: { rows: { rowId: number; date: string; merchant: string; amount: string; category: string; status: string }[] }) {
+  return <div className="mt-6 overflow-hidden rounded-2xl border border-border"><div className="border-b border-border bg-muted/60 px-4 py-3 text-sm font-semibold">분류 미리보기 <span className="ml-1 text-xs font-normal text-muted-foreground">최대 5건 표시</span></div><div className="divide-y divide-border">{rows.map((row) => <div key={row.rowId} className="grid gap-2 px-4 py-3 sm:grid-cols-[100px_1.2fr_1fr_130px]"><div className="text-xs text-muted-foreground">{row.date}</div><div className="min-w-0"><div className="truncate text-sm font-medium">{row.merchant}</div><div className="text-xs text-muted-foreground">{row.amount}</div></div><div className="break-words text-sm text-muted-foreground">{row.category}</div><div><span className={`inline-flex rounded-full px-2 py-1 text-[11px] font-semibold ${row.status === "검토 필요" ? "bg-orange-500/10 text-orange-700 dark:text-orange-300" : row.status === "중복 가능" ? "bg-sky-500/10 text-sky-700 dark:text-sky-300" : "bg-primary/10 text-primary"}`}>{row.status}</span></div></div>)}</div></div>;
 }
 
 function AccountsPage({ toast, onAdd }: { toast: (message: string) => void; onAdd: () => void }) {
@@ -587,6 +637,6 @@ export default function Home() {
   const [toastText, setToastText] = useState<string | null>(null);
   const toast = (message: string) => { setToastText(message); window.setTimeout(() => setToastText(null), 2400); };
   const onAdd = () => toast("거래 입력 모달은 프로토타입 상태입니다.");
-  const page = location === "/transactions" ? <TransactionsPage toast={toast} onAdd={onAdd} /> : location === "/csv-import" ? <CsvImportPage toast={toast} onAdd={onAdd} /> : location === "/properties" ? <PropertiesPage toast={toast} onAdd={onAdd} /> : location === "/accounts" ? <AccountsPage toast={toast} onAdd={onAdd} /> : location === "/budgets" ? <BudgetsPage toast={toast} onAdd={onAdd} /> : <Dashboard toast={toast} onAdd={onAdd} />;
+  const page = location === "/transactions" ? <TransactionsPage toast={toast} onAdd={onAdd} /> : location === "/csv-import" ? <CsvImportPage toast={toast} onAdd={onAdd} /> : location === "/properties" ? <PropertiesPage toast={toast} onAdd={onAdd} /> : location === "/accounts" ? <AccountsPage toast={toast} onAdd={onAdd} /> : location === "/budgets" ? <BudgetsPage toast={toast} onAdd={onAdd} /> : location === "/categories" ? <AppShell title="카테고리" subtitle="가족 생활비 분류를 관리합니다." onAdd={onAdd}><FamilyCategoriesPage /></AppShell> : <Dashboard toast={toast} onAdd={onAdd} />;
   return <>{page}{toastText && <div role="status" className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-foreground px-4 py-3 text-sm font-medium text-background shadow-card lg:bottom-8"><Check className="size-4 text-primary" />{toastText}</div>}<div className="sr-only">테마: {theme}</div></>;
 }

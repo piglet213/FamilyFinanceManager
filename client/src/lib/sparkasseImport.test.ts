@@ -7,6 +7,7 @@ import {
   parseSparkasseCsv,
   SPARKASSE_FAMILY_EXPENSE_RULES,
 } from "./sparkasseImport";
+import { confirmClassification, confirmSplit, createReviewRows, createUserRule, parseSplitAmount, sameUserRule, summarizeReview } from "./sparkasseReview";
 
 type Fixture = {
   bookingDate: string;
@@ -153,5 +154,129 @@ describe("Sparkasse CSV import engine", () => {
     expect(result.transactions).toHaveLength(0);
     expect(result.summary.rejected).toBe(1);
     expect(result.errors[0]).toContain("지원하지 않는 통화");
+  });
+
+  it("explains the matched rule and keeps duplicate and classification review separate", () => {
+    const known = row({ bookingDate: "14.12.26", bookingText: "KARTENZAHLUNG", purpose: "", merchant: "LIDL", amount: "-12,34", reference: "duplicate" });
+    const result = classifySparkasseRows([known, known]);
+    const review = createReviewRows(result.transactions);
+    expect(result.transactions[0]?.recommendationReason).toContain("lidl");
+    expect(result.transactions[1]?.status).toBe("review");
+    expect(review[1]?.classificationConfirmed).toBe(true);
+    expect(review[1]?.duplicateDecision).toBe("pending");
+    expect(summarizeReview(review)).toEqual({ ready: 1, pending: 1, excluded: 0 });
+    expect(summarizeReview([review[0]!, { ...review[1]!, duplicateDecision: "exclude" }])).toEqual({ ready: 1, pending: 0, excluded: 1 });
+    expect(summarizeReview([review[0]!, { ...review[1]!, duplicateDecision: "include" }])).toEqual({ ready: 2, pending: 0, excluded: 0 });
+  });
+
+  it("requires a complete classification and keeps an unresolved duplicate on hold", () => {
+    const unknown = row({ bookingDate: "14.12.26", bookingText: "KARTENZAHLUNG", purpose: "", merchant: "Unbekannt", amount: "-18,20", reference: "unknown" });
+    const review = createReviewRows(classifySparkasseRows([unknown, unknown]).transactions);
+    const draft = { flow: "expense" as const, area: "rental" as const, category: "수선", subcategory: "수리", property: "", countsAsRegularIncome: false };
+    expect(() => confirmClassification(review[1]!, draft)).toThrow("임대 부동산");
+    expect(() => confirmClassification(review[1]!, { ...draft, category: " " })).toThrow("대분류");
+    const confirmed = confirmClassification(review[1]!, { ...draft, property: "건물 A" });
+    expect(confirmed.transaction.property).toBe("건물 A");
+    expect(confirmed.transaction.countsTowardFamilySpending).toBe(false);
+    expect(confirmed.recommendation.reason).toBe(review[1]?.recommendation.reason);
+    expect(summarizeReview([review[0]!, confirmed])).toEqual({ ready: 0, pending: 2, excluded: 0 });
+    expect(summarizeReview([review[0]!, { ...confirmed, duplicateDecision: "include" }])).toEqual({ ready: 1, pending: 1, excluded: 0 });
+  });
+
+  it("holds ambiguous merchants, cash, card payments and property expenses for review", () => {
+    const result = classifySparkasseRows([
+      row({ bookingDate: "14.12.26", bookingText: "KARTENZAHLUNG", purpose: "", merchant: "Amazon", amount: "-20,00" }),
+      row({ bookingDate: "14.12.26", bookingText: "BARGELDAUSZAHLUNG", purpose: "", merchant: "Geldautomat", amount: "-100,00" }),
+      row({ bookingDate: "14.12.26", bookingText: "UEBERWEISUNG", purpose: "MasterCard", merchant: "Avarda Bank", amount: "-80,00" }),
+      row({ bookingDate: "14.12.26", bookingText: "LASTSCHRIFT", purpose: "Hausverwaltung", merchant: "Verwaltung", amount: "-50,00" }),
+      row({ bookingDate: "14.12.26", bookingText: "GUTSCHRIFT", purpose: "PayPal", merchant: "PayPal", amount: "20,00" }),
+    ]);
+    expect(result.transactions.map((transaction) => transaction.status)).toEqual(["review", "review", "review", "review", "review"]);
+    expect(result.transactions[0]?.recommendationReason).toContain("구매 내용");
+    expect(result.transactions[3]?.recommendationReason).toContain("부동산");
+    expect(summarizeReview(createReviewRows(result.transactions))).toEqual({ ready: 0, pending: 5, excluded: 0 });
+  });
+
+  it("applies a confirmed merchant rule on the next import without affecting opposite-direction payments", () => {
+    const transactions = classifySparkasseRows([
+      row({ bookingDate: "14.12.26", bookingText: "KARTENZAHLUNG", purpose: "Kauf", merchant: "Demo Shop", amount: "-20,00" }),
+      row({ bookingDate: "15.12.26", bookingText: "GUTSCHRIFT", purpose: "Kauf", merchant: "Demo Shop", amount: "20,00" }),
+    ]).transactions;
+    const draft = { flow: "expense" as const, area: "family" as const, category: "식료품", subcategory: "식품", property: "", countsAsRegularIncome: false };
+    const rule = createUserRule(1, transactions[0]!, "merchant", draft);
+    const reviewed = createReviewRows(transactions, [rule]);
+    expect(reviewed[0]?.userRuleApplied).toBe(true);
+    expect(reviewed[0]?.transaction.category).toBe("식료품");
+    expect(reviewed[0]?.transaction.countsTowardFamilySpending).toBe(true);
+    expect(reviewed[1]?.userRuleApplied).toBe(false);
+    expect(reviewed[1]?.classificationConfirmed).toBe(false);
+    expect(createReviewRows(transactions)[0]?.classificationConfirmed).toBe(false);
+  });
+
+  it("matches full merchant and purpose conservatively and rejects incomplete rule criteria", () => {
+    const transactions = classifySparkasseRows([
+      row({ bookingDate: "14.12.26", bookingText: "KARTENZAHLUNG", purpose: "Bestellung 1", merchant: "Demo Shop/Berlin", amount: "-20,00" }),
+      row({ bookingDate: "15.12.26", bookingText: "KARTENZAHLUNG", purpose: "Bestellung 2", merchant: "Demo Shop/Berlin", amount: "-20,00" }),
+      row({ bookingDate: "16.12.26", bookingText: "KARTENZAHLUNG", purpose: "Bestellung 1", merchant: "Demo Shop/Hamburg", amount: "-20,00" }),
+      row({ bookingDate: "17.12.26", bookingText: "KARTENZAHLUNG", purpose: "", merchant: "", amount: "-20,00" }),
+    ]).transactions;
+    const draft = { flow: "expense" as const, area: "family" as const, category: "생활", subcategory: "기타", property: "", countsAsRegularIncome: false };
+    const rule = createUserRule(1, transactions[0]!, "merchant-purpose", draft);
+    expect(createReviewRows(transactions, [rule]).map((item) => item.userRuleApplied)).toEqual([true, false, false, false]);
+    expect(() => createUserRule(2, transactions[3]!, "merchant", draft)).toThrow("원본 거래처");
+    expect(() => createUserRule(2, { ...transactions[0]!, purpose: " " }, "merchant-purpose", draft)).toThrow("거래 내용");
+    expect(sameUserRule(rule, { ...rule, id: 2, merchant: " demo shop/berlin ", purpose: "BESTELLUNG 1" })).toBe(true);
+  });
+
+  it("holds conflicting rules, preserves duplicate decisions and applies the edited rule on reimport", () => {
+    const item = row({ bookingDate: "14.12.26", bookingText: "KARTENZAHLUNG", purpose: "Kauf", merchant: "Demo Shop", amount: "-20,00" });
+    const transactions = classifySparkasseRows([item, item]).transactions;
+    const first = { flow: "expense" as const, area: "family" as const, category: "식료품", subcategory: "식품", property: "", countsAsRegularIncome: false };
+    const second = { ...first, category: "쇼핑" };
+    const broadRule = createUserRule(1, transactions[0]!, "merchant", first);
+    const specificRule = createUserRule(2, transactions[0]!, "merchant-purpose", second);
+    const conflict = createReviewRows(transactions, [broadRule, specificRule]);
+    expect(conflict[0]?.classificationConfirmed).toBe(false);
+    expect(conflict[0]?.conflictingRules).toHaveLength(2);
+    expect(conflict[1]?.duplicateDecision).toBe("pending");
+    expect(confirmClassification(conflict[1]!, second).duplicateDecision).toBe("pending");
+    const resolved = createReviewRows(transactions, [broadRule, { ...specificRule, classification: first }]);
+    expect(resolved[0]?.userRuleApplied).toBe(true);
+    expect(resolved[1]?.duplicateDecision).toBe("pending");
+    expect(summarizeReview(resolved)).toEqual({ ready: 1, pending: 1, excluded: 0 });
+  });
+
+  it("splits a card settlement into exact expense allocations without counting the parent as spending", () => {
+    const transaction = row({ bookingDate: "14.12.26", bookingText: "UEBERWEISUNG", purpose: "MasterCard", merchant: "Avarda Bank", amount: "-2.592,96" });
+    const review = createReviewRows(classifySparkasseRows([transaction, transaction]).transactions);
+    const classification = { flow: "expense" as const, area: "family" as const, category: "여행", subcategory: "항공권", property: "", countsAsRegularIncome: false };
+    const items = [
+      { amount: "1.592,96", classification },
+      { amount: "1.000,00", classification: { ...classification, subcategory: "호텔" } },
+    ];
+    const result = confirmSplit(review[1]!, items);
+    expect(result.allocations.map((item) => item.amountCents)).toEqual([159296, 100000]);
+    expect(result.allocations.map((item) => item.classification.subcategory)).toEqual(["항공권", "호텔"]);
+    expect(result.transaction.countsTowardFamilySpending).toBe(false);
+    expect(result.duplicateDecision).toBe("pending");
+    expect(summarizeReview([result]).pending).toBe(1);
+    expect(confirmClassification(result, classification).allocations).toEqual([]);
+    expect(review[1]?.allocations).toEqual([]);
+  });
+
+  it("rejects invalid split amounts, non-expenses and totals that differ from the card charge", () => {
+    const transaction = row({ bookingDate: "14.12.26", bookingText: "UEBERWEISUNG", purpose: "MasterCard", merchant: "Avarda Bank", amount: "-100,00" });
+    const review = createReviewRows(classifySparkasseRows([transaction]).transactions)[0]!;
+    const classification = { flow: "expense" as const, area: "family" as const, category: "여행", subcategory: "호텔", property: "", countsAsRegularIncome: false };
+    expect(parseSplitAmount("1.234,56")).toBe(123456);
+    expect(parseSplitAmount("0,01")).toBe(1);
+    for (const invalid of ["", "0", "-1", "1.25", "1,234", "1.00,00", "9007199254740992"]) {
+      expect(() => parseSplitAmount(invalid)).toThrow();
+    }
+    expect(() => confirmSplit(review, [{ amount: "50,00", classification }])).toThrow("두 개");
+    expect(() => confirmSplit(review, [{ amount: "50,00", classification }, { amount: "49,99", classification }])).toThrow("합계");
+    expect(() => confirmSplit(review, [{ amount: "50,00", classification }, { amount: "50,01", classification }])).toThrow("합계");
+    expect(() => confirmSplit(review, [{ amount: "50,00", classification }, { amount: "50,00", classification: { ...classification, flow: "transfer" } }])).toThrow("지출");
+    expect(() => confirmSplit({ ...review, isCardSettlement: false }, [{ amount: "50,00", classification }, { amount: "50,00", classification }])).toThrow("카드대금");
   });
 });
